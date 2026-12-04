@@ -10,10 +10,13 @@ is made deterministic and for what "intact" means precisely.
 """
 
 import asyncio
+import os
+from tempfile import mkstemp
 
 from sqlalchemy import event
 from sqlalchemy import select
 from sqlalchemy import testing
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.asyncio.base import _run_to_completion
 from sqlalchemy.pool import AsyncAdaptedQueuePool
@@ -80,6 +83,26 @@ async def _connect_close_then_reuse(async_engine):
                 await conn.invalidate()
             await conn2.execute(select(1))
         raise
+
+
+async def _begin_select_insert(async_engine):
+    """A fixture that illustrates a SELECT followed by a write in the same
+    transaction."""
+
+    async with async_engine.begin() as conn:
+        await conn.execute(text("select x from t"))
+        await conn.execute(text("insert into t (x) values (1)"))
+
+
+async def _begin_stream_insert(async_engine):
+    """A fixture that illustrates a SELECT through a server side cursor
+    followed by a write in the same transaction."""
+
+    async with async_engine.begin() as conn:
+        result = await conn.stream(text("select x from t"))
+        await result.fetchmany(2)
+        await result.close()
+        await conn.execute(text("insert into t (x) values (1)"))
 
 
 class AsyncCancellationTest(fixtures.TestBase):
@@ -195,6 +218,56 @@ class AsyncCancellationTest(fixtures.TestBase):
             ),
             [],
         )
+
+    @testing.only_on("sqlite+aiosqlite")
+    @testing.combinations(
+        (_begin_select_insert,),
+        (_begin_stream_insert,),
+        argnames="scenario",
+    )
+    @async_test
+    async def test_cancel_anywhere_open_cursor(
+        self, async_testing_engine, scenario
+    ):
+        """a cursor left open by a cancellation is closed along with its
+        connection, so that the database is not left locked.  #13831"""
+
+        # a file database, as a memory database is not shared between
+        # connections
+        fd, name = mkstemp(suffix=".db")
+        os.close(fd)
+
+        def file_engine_factory():
+            # the sqlite3 timeout is kept short so that a lock that was
+            # not released fails the next use of the pool right away
+            return async_testing_engine(
+                url=testing.db.url.set(database=name),
+                options={
+                    "poolclass": AsyncAdaptedQueuePool,
+                    "pool_size": 1,
+                    "max_overflow": 0,
+                    "pool_timeout": 1,
+                    "connect_args": {"timeout": 0.5},
+                },
+            )
+
+        try:
+            async_engine = file_engine_factory()
+            async with async_engine.begin() as conn:
+                await conn.exec_driver_sql("create table t (x int)")
+                await conn.exec_driver_sql(
+                    "insert into t (x) values (1), (2), (3)"
+                )
+            await async_engine.dispose()
+
+            eq_(
+                await cancellation.sweep(
+                    file_engine_factory, scenario, warm=True
+                ),
+                [],
+            )
+        finally:
+            os.unlink(name)
 
     @testing.only_on(
         ["postgresql", "oracle"],
