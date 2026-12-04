@@ -124,6 +124,7 @@ from typing import Optional
 from typing import Sequence
 from typing import TYPE_CHECKING
 from typing import Union
+import weakref
 
 from .base import SQLiteExecutionContext
 from .pysqlite import SQLiteDialect_pysqlite
@@ -188,6 +189,7 @@ class AsyncAdapt_aiosqlite_cursor:
 
         try:
             _cursor: AsyncIODBAPICursor = self.await_(self._connection.cursor())  # type: ignore[arg-type] # noqa: E501
+            self._adapt_connection._cursors.add(_cursor)
 
             if parameters is None:
                 self.await_(_cursor.execute(operation))
@@ -219,6 +221,7 @@ class AsyncAdapt_aiosqlite_cursor:
     ) -> Any:
         try:
             _cursor: AsyncIODBAPICursor = self.await_(self._connection.cursor())  # type: ignore[arg-type] # noqa: E501
+            self._adapt_connection._cursors.add(_cursor)
             self.await_(_cursor.executemany(operation, seq_of_parameters))
             self.description = None
             self.lastrowid = _cursor.lastrowid
@@ -286,11 +289,12 @@ class AsyncAdapt_aiosqlite_ss_cursor(AsyncAdapt_aiosqlite_cursor):
 
 class AsyncAdapt_aiosqlite_connection(AsyncAdapt_terminate, AdaptedConnection):
     await_ = staticmethod(await_only)
-    __slots__ = ("dbapi",)
+    __slots__ = ("dbapi", "_cursors")
 
     def __init__(self, dbapi: Any, connection: AsyncIODBAPIConnection) -> None:
         self.dbapi = dbapi
         self._connection = connection
+        self._cursors: weakref.WeakSet[AsyncIODBAPICursor] = weakref.WeakSet()
 
     @property
     def isolation_level(self) -> Optional[str]:
@@ -331,7 +335,9 @@ class AsyncAdapt_aiosqlite_connection(AsyncAdapt_terminate, AdaptedConnection):
             return AsyncAdapt_aiosqlite_cursor(self)
 
     def execute(self, *args: Any, **kw: Any) -> Any:
-        return self.await_(self._connection.execute(*args, **kw))
+        cursor = self.await_(self._connection.execute(*args, **kw))
+        self._cursors.add(cursor)
+        return cursor
 
     def rollback(self) -> None:
         try:
@@ -345,9 +351,20 @@ class AsyncAdapt_aiosqlite_connection(AsyncAdapt_terminate, AdaptedConnection):
         except Exception as error:
             self._handle_exception(error)
 
+    async def _close_async(self) -> None:
+        # closing the connection does not close the cursors.  see #13831
+        try:
+            for cursor in list(self._cursors):
+                await cursor.close()
+        except ValueError:
+            # aiosqlite raises this if the connection is already closed
+            pass
+        finally:
+            await self._connection.close()
+
     def close(self) -> None:
         try:
-            self.await_(self._connection.close())
+            self.await_(self._close_async())
         except ValueError:
             # this is undocumented for aiosqlite, that ValueError
             # was raised if .close() was called more than once, which is
@@ -374,7 +391,7 @@ class AsyncAdapt_aiosqlite_connection(AsyncAdapt_terminate, AdaptedConnection):
 
     async def _terminate_graceful_close(self) -> None:
         """Try to close connection gracefully"""
-        await self._connection.close()
+        await self._close_async()
 
     def _terminate_force_close(self) -> None:
         """Terminate the connection"""

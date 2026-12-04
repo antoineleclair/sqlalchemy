@@ -1,0 +1,14 @@
+.. change::
+    :tags: bug, sqlite, asyncio
+    :tickets: 13831
+    :versions: 2.1.10
+
+    Fixed issue in the aiosqlite dialect where a cancellation received while
+    a statement was executing or while its rows were being fetched would
+    leave the database locked, causing commits on other connections to fail
+    with "database is locked" until the cursor was garbage collected.  The
+    cursor remains referenced by frames in the traceback of the
+    ``CancelledError``, and as of Python 3.11 ``sqlite3`` no longer finalizes
+    the statements of a connection when it is closed.  The dialect now closes
+    any cursors that are still referenced before closing the connection.
+    Pull request courtesy Antoine Leclair.
